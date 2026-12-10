@@ -22,6 +22,7 @@
 #include <avp/platform/platform_profile.h>
 #include "avp/image/boot/patch_store.h"
 #include <stdint.h>
+#include "gpu_dev_unmap_timeout.h"
 
 /*
  * The stack guard lives in .data, which is linked to DRAM the runtime has
@@ -421,7 +422,12 @@ HANDOFF static int map_range(
         *at |= (uint64_t)entry[ADT_PROP_HEADER + k] << (k * 8);
         *len |= (uint64_t)entry[ADT_PROP_HEADER + 8 + k] << (k * 8);
     }
-    return *at != 0 && *len != 0;
+    if (*at == 0 || *len == 0 || *at == ~0ull || *len == ~0ull || *at + *len < *at) {
+        *at = 0;
+        *len = 0;
+        return 0;
+    }
+    return 1;
 }
 
 HANDOFF static int kc_text_range(uint8_t *root, uint64_t *at, uint64_t *len)
@@ -564,6 +570,11 @@ HANDOFF void sptm_handoff_kernel_patch(uint64_t tree, uint64_t scratch)
             adt_wr32((uint8_t *)(scratch + 176), 0xdead);
         }
     }
+    say("OpenBootROM: kernel PTCH base ");
+    say_hex(at);
+    say(" length ");
+    say_hex(len);
+    say("\n");
     patch_store_apply(PATCH_STAGE_KERNEL, (uint8_t *)at);
     {
         uint64_t txm_at, txm_len;
@@ -1848,6 +1859,51 @@ HANDOFF void sptm_handoff_production_status(uint64_t tree, uint64_t scratch)
 #define BA_COMMAND_LEN   512
 #define BOOT_ARGS_EXTRA  0x00161000ULL
 
+/* Development-only GPU latency accommodation, explicitly supplied through
+ * the existing host --boot-args input. No token means no scan or mutation.
+ * rec:retained-r1 secure-unmap request entered the real inbox in ~31 us,
+ * then completed late after synchronous TA work. This changes only the
+ * finite budget, preserving the real ring/panic/completion checks. */
+HANDOFF static void sptm_handoff_gpu_unmap_timeout(uint64_t tree)
+{
+    static const char magic[] = "OMVBARG";
+    const volatile char *extra = (const volatile char *)BOOT_ARGS_EXTRA;
+    uint32_t ns = 0;
+    uint64_t at = 0, length = 0, offset = 0;
+    unsigned i;
+    int status;
+
+    for (i = 0; i < sizeof(magic) - 1; i++) {
+        if (extra[i] != magic[i]) return;
+    }
+    status = gpu_dev_unmap_parse(extra + sizeof(magic), BA_COMMAND_LEN, &ns);
+    if (status == 0) return;
+    if (status > 0) {
+        status = kc_text_range((uint8_t *)tree, &at, &length)
+            ? gpu_dev_unmap_apply((uint8_t *)at, length, ns, &offset) : -2;
+    }
+    say("OpenBootROM: gpu-dev-unmap-timeout default-ns ");
+    say_hex(GPU_DEV_UNMAP_DEFAULT_NS);
+    say(" requested-ns ");
+    say_hex(ns);
+    say(" status ");
+    say_hex((uint64_t)(int64_t)status);
+    if (status != 1) {
+        /* An explicit request must not silently run with another budget.
+         * The matcher validates uniqueness before any write. */
+        say(" NOT APPLIED; halting before kernel entry\n");
+        for (;;) __asm__ volatile("wfe");
+    }
+    adt_clean((uint8_t *)(at + offset), (uint8_t *)(at + offset + 8));
+    say(" initializer-pa ");
+    say_hex(at + offset);
+    say(" words ");
+    say_hex(adt_rd32((uint8_t *)(at + offset)));
+    say(" ");
+    say_hex(adt_rd32((uint8_t *)(at + offset + 4)));
+    say("\n");
+}
+
 /* The one token that says this boot has a scaler behind `arm-io/scaler0`. */
 static const char handoff_scaler_arg[] = "scaler0=1";
 /*
@@ -2573,6 +2629,108 @@ HANDOFF static void dart_lock_taggers(uint8_t *root)
 }
 
 void sptm_handoff_dcp_firmware(uint64_t tree, uint64_t scratch);
+void sptm_handoff_gfx_firmware(uint64_t tree, uint64_t scratch);
+
+/*
+ * The graphics coprocessor's firmware, described the way iBoot describes it
+ * after loading GFX.img4 (measured on the real d16 chain: the coprocessor
+ * table at iBoot image 0x1b4930 names {GFX, gfx-asc/iop-gfx-nub, gfx-asc,
+ * GFX.img4}, and what the load leaves on the nub is the same triple the DCP
+ * path below writes -- pre-loaded, segment-names, segment-ranges).  The
+ * board's own tree carries only firmware-name on iop-gfx-nub, so RTBuddy's
+ * _initConfigEDT takes the firmware-service wait: _attemptFirmwareLoad
+ * registers a matching notification and no RTBuddyFirmwareService ever
+ * publishes, which is the AGXAcceleratorG14P "Cannot find firmware" wait and
+ * the failed probe this machine shows.
+ *
+ * The truthful description here is that the firmware IS loaded and running:
+ * the machine model executes armfw_g14p beside the kernel from reset.  So
+ * the nub is dressed exactly the way an iBoot that had loaded it would leave
+ * it -- pre-loaded (iBootLoaded in RTBuddy::start, the handshake with an
+ * already-running coprocessor), the two segment names, and the ranges
+ * describing where the model actually put the image.  Breadcrumb at
+ * scratch + 216: 0xa3e0 entering, 0xa3ff done; each failed step 0xa3e1 up.
+ */
+HANDOFF void sptm_handoff_gfx_firmware(uint64_t tree, uint64_t scratch)
+{
+    static const char preloaded[] = "pre-loaded";
+    static const char seg_names[] = "segment-names";
+    static const char seg_ranges[] = "segment-ranges";
+    static const char text_data[] = "__TEXT;__DATA";
+    static const char fw_name[] = "firmware-name";
+    static const char running[] = "running";
+    static const uint8_t gfx_name[8] = { 'G', 'F', 'X', 0, 0, 0, 0, 0 };
+    uint8_t *root = (uint8_t *)tree;
+    uint8_t *mark = (uint8_t *)(scratch + 216);
+    uint8_t ranges[64];
+    uint8_t *nub;
+
+    adt_wr32(mark, 0xa3e0);
+    nub = adt_child(adt_child(adt_child(root, "arm-io"), "gfx-asc"),
+                    "iop-gfx-nub");
+    if (nub == 0) {
+        adt_wr32(mark, 0xa3e1);
+        return;
+    }
+    /* Already dressed (a future chain that loads its own GFX.img4)? */
+    if (adt_prop(nub, seg_ranges) != 0) {
+        adt_wr32(mark, 0xa3ef);
+        return;
+    }
+    if (adt_add_prop(root, nub, preloaded, sizeof(preloaded), 1) == 0) {
+        adt_wr32(mark, 0xa3e2);
+        return;
+    }
+    nub = adt_child(adt_child(adt_child(root, "arm-io"), "gfx-asc"),
+                    "iop-gfx-nub");
+    if (adt_add_prop_bytes(root, nub, seg_names, sizeof(seg_names),
+                           (const uint8_t *)text_data,
+                           sizeof(text_data)) == 0) {
+        adt_wr32(mark, 0xa3e3);
+        return;
+    }
+    /*
+     * The model's arrangement: armfw_g14p runs beside the kernel with its
+     * image at the carve base the loader maps it at (the same pair the DCP
+     * path describes, only this coprocessor's).  __TEXT and __DATA sizes
+     * from the image's own Mach-O (20A362 b000: 0x58000 / 0x78000).
+     */
+    {
+        uint64_t base = 0x8FF578000ULL;
+
+        adt_wr64(ranges + 0,  base);
+        adt_wr64(ranges + 8,  0);
+        adt_wr64(ranges + 16, 0);
+        adt_wr64(ranges + 24, (1ULL << 32) | 0x58000);
+        adt_wr64(ranges + 32, base + 0x58000);
+        adt_wr64(ranges + 40, 0x58000);
+        adt_wr64(ranges + 48, 0x58000);
+        adt_wr64(ranges + 56, 0x78000);
+    }
+    nub = adt_child(adt_child(adt_child(root, "arm-io"), "gfx-asc"),
+                    "iop-gfx-nub");
+    if (adt_add_prop_bytes(root, nub, seg_ranges, sizeof(seg_ranges), ranges,
+                           sizeof(ranges)) == 0) {
+        adt_wr32(mark, 0xa3e4);
+        return;
+    }
+    nub = adt_child(adt_child(adt_child(root, "arm-io"), "gfx-asc"),
+                    "iop-gfx-nub");
+    if (adt_add_prop_bytes(root, nub, fw_name, sizeof(fw_name), gfx_name,
+                           sizeof(gfx_name)) == 0) {
+        adt_wr32(mark, 0xa3e5);
+        return;
+    }
+    /* The core is executing when the kernel first looks -- see the DCP
+     * path's `running` note for the flag _initConfigEDT reads. */
+    nub = adt_child(adt_child(adt_child(root, "arm-io"), "gfx-asc"),
+                    "iop-gfx-nub");
+    if (adt_add_prop(root, nub, running, sizeof(running), 1) == 0) {
+        adt_wr32(mark, 0xa3e6);
+        return;
+    }
+    adt_wr32(mark, 0xa3ff);
+}
 
 HANDOFF void sptm_handoff_dcp_firmware(uint64_t tree, uint64_t scratch)
 {
@@ -3334,6 +3492,8 @@ HANDOFF void sptm_handoff_clpc_no_ane(uint64_t tree, uint64_t scratch)
     unsigned k;
     unsigned found = 0;
 
+    (void)scratch;
+
     for (k = 0; k < sizeof(magic) - 1; k++) {
         if (extra[k] != magic[k]) {
             return;
@@ -3362,6 +3522,79 @@ HANDOFF void sptm_handoff_clpc_no_ane(uint64_t tree, uint64_t scratch)
     if (adt_add_prop_cap(root, clpc, name, sizeof(name), 1,
                          adt_rd32((uint8_t *)(scratch + 208))) != 0) {
         say("OpenBootROM: clpcnoane=1, /arm-io/pmgr/clpc carries ane-disabled\n");
+    }
+}
+
+/*
+ * Mirror `noidle=1` (from `-M apple-iphone,sleep-resume=off`, default for
+ * debugging) into `/defaults/sleep-disabled = <uint32 1>`.
+ *
+ * Stock XNU `IOPMrootDomain::start` reads `noidle` into `gNoIdleFlag` (skips
+ * idle sleep timers) AND reads `/defaults/sleep-disabled` via `PE_get_default`
+ * into `gSleepDisabledFlag` (causes `checkSystemCanSleep` to return 0 with
+ * `kPMConfigPreventSystemSleep`), preventing iOS `powerd` / Lock Screen auto-
+ * sleep from entering S2R hibernate (`pmu go hib`) during debugging sessions.
+ * When `sleep-resume=on`, `noidle=1` is absent and this is a complete no-op.
+ */
+void sptm_handoff_sleep_disabled(uint64_t tree, uint64_t scratch);
+
+HANDOFF void sptm_handoff_sleep_disabled(uint64_t tree, uint64_t scratch)
+{
+    static const char arg[] = "noidle=1";
+    static const char name[] = "sleep-disabled";
+    static const char magic[] = "OMVBARG";
+    const volatile char *extra = (const volatile char *)BOOT_ARGS_EXTRA;
+    uint8_t *root = (uint8_t *)tree;
+    uint8_t *defaults;
+    uint8_t *prop;
+    unsigned k;
+    unsigned found = 0;
+
+    (void)scratch;
+
+    for (k = 0; k < sizeof(magic) - 1; k++) {
+        if (extra[k] != magic[k]) {
+            return;
+        }
+    }
+    {
+        const volatile char *host = extra + sizeof(magic);
+        unsigned at;
+
+        for (at = 0; host[at] != '\0' && found == 0; at++) {
+            unsigned j = 0;
+
+            if (at > 0 && host[at - 1] != ' ' && host[at - 1] != '\t') {
+                continue;
+            }
+            while (arg[j] != 0 && host[at + j] == arg[j]) {
+                j++;
+            }
+            if (arg[j] == 0 &&
+                (host[at + j] == '\0' || host[at + j] == ' ' ||
+                 host[at + j] == '\t')) {
+                found = 1;
+            }
+        }
+    }
+    if (found == 0) {
+        return;
+    }
+    defaults = adt_child(root, "defaults");
+    if (defaults == 0) {
+        return;
+    }
+    prop = adt_prop(defaults, name);
+    if (prop != 0) {
+        if ((adt_rd32(prop + 32) & 0x7fffffffu) >= 4u) {
+            adt_wr32(prop + ADT_PROP_HEADER, 1u);
+            adt_clean(prop + ADT_PROP_HEADER, prop + ADT_PROP_HEADER + 4u);
+            say("OpenBootROM: noidle=1, /defaults/sleep-disabled = 1\n");
+        }
+        return;
+    }
+    if (adt_add_prop(root, defaults, name, sizeof(name), 1) != 0) {
+        say("OpenBootROM: noidle=1, /defaults carries sleep-disabled\n");
     }
 }
 
@@ -3972,6 +4205,22 @@ static const struct {
 } handoff_renamed[] = {
     { "nub-spmi0", 0, "btm", "battery-data-collection",
       "x-battery-data-collection" },
+    /*
+     * /arm-io/smc-i2c1/tristar carries function-ldcm_bypass_en pointing at
+     * /arm-io/spi3/audio-codec (CS42L77).  Without an audio-codec model,
+     * AppleCS42L77Audio::start fails Ping() (devID=0xffffffff) and never
+     * registers its AppleARMFunction, so AppleTriStarBuiltIn::start hangs
+     * forever in AppleARMFunction::withProvider(..., -1) before calling
+     * AppleTriStarDock::start.  Without Port-Lightning@1 registered,
+     * IOAccessoryPortUSB::start (IapOverUsbHid) blocks forever in
+     * IOPort::copyBuiltInPortForService(..., -1) before finalizeConfiguration(),
+     * leaving IOUSBDeviceController at 14/15 functions and never calling
+     * startUSBStack() (DCFG/DCTL/DEVTEN stay 0, apple-ncm never attaches).
+     * Liquid-detection bypass is optional; renaming the property lets tristar
+     * finish starting and register Port-Lightning@1.
+     */
+    { "smc-i2c1", 0, "tristar", "function-ldcm_bypass_en",
+      "x-function-ldcm_bypass_en" },
 };
 
 /*
@@ -4251,6 +4500,34 @@ HANDOFF void sptm_handoff_ignore_devices(uint64_t tree, uint64_t scratch)
             for (n = 0; to[n] != 0; n++) {
             }
             prop[c] = (uint8_t)(c < n ? to[c] : 0);
+        }
+    }
+    /*
+     * Real iBoot fills /arm-io/smc/iop-smc-nub/smc-charger's boot-adapter-id
+     * and boot-voltage placeholders when booting attached to a USB host.
+     * AppleSMCChargerPS::initWithCharger reads boot-adapter-id into
+     * _bootBrickID, and _debounceTimerCallback maps 1 to
+     * IOAccessoryPowerSourceItemUSB_ChargingPort(type=3, SDP) -> kBehaviorUSBData,
+     * which tells Port-Lightning@1 to publish an active USB2 Device transport
+     * so AppleUSBXDCIARM connects the USB gadget.
+     */
+    {
+        uint8_t *smc = adt_child(arm_io, "smc");
+        uint8_t *nub = smc != 0 ? adt_child(smc, "iop-smc-nub") : 0;
+        uint8_t *chg = nub != 0 ? adt_child(nub, "smc-charger") : 0;
+
+        if (chg != 0) {
+            uint8_t *aid = adt_prop(chg, "boot-adapter-id");
+            uint8_t *volt = adt_prop(chg, "boot-voltage");
+
+            if (aid != 0 && adt_prop_size(aid) == 4u) {
+                adt_wr32(aid + ADT_PROP_HEADER, 1u);
+                adt_clean(aid + ADT_PROP_HEADER, aid + ADT_PROP_HEADER + 4u);
+            }
+            if (volt != 0 && adt_prop_size(volt) == 4u) {
+                adt_wr32(volt + ADT_PROP_HEADER, 5000u);
+                adt_clean(volt + ADT_PROP_HEADER, volt + ADT_PROP_HEADER + 4u);
+            }
         }
     }
     adt_wr32(mark, 0x5d10 | done);
@@ -4743,10 +5020,16 @@ HANDOFF static void patch_store_apply(uint32_t stage, uint8_t *base)
     uint32_t count = 0;
     const AVPImagePatch *patches = patch_store_patches(stage, &count);
     uint32_t i;
+    uint32_t applied = 0;
 
     if (patches == 0 || base == 0 || count == 0) {
         return;
     }
+    say("OpenBootROM: kernel patch table stage ");
+    say_hex(stage);
+    say(" count ");
+    say_hex(count);
+    say("\n");
     for (i = 0; i < count; i++) {
         uint8_t *at = base + patches[i].offset;
 
@@ -4755,9 +5038,24 @@ HANDOFF static void patch_store_apply(uint32_t stage, uint8_t *base)
             continue;
         }
 
+        if (patches[i].offset == 0x1dd2fb4u ||
+            patches[i].offset == 0x1de28c4u ||
+            patches[i].offset == 0x1df1c4cu) {
+            say("OpenBootROM: kernel hook row ");
+            say_hex(patches[i].offset);
+            say(" old ");
+            say_hex(adt_rd32(at));
+            say(" new ");
+            say_hex(patches[i].instruction);
+            say("\n");
+        }
         adt_wr32(at, patches[i].instruction);
         adt_clean(at, at + 4);
+        applied++;
     }
+    say("OpenBootROM: kernel patch table applied ");
+    say_hex(applied);
+    say("\n");
     __asm__ volatile("ic ialluis" ::: "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     __asm__ volatile("isb" ::: "memory");
@@ -5626,12 +5924,17 @@ HANDOFF uint32_t sptm_handoff_run(
     sptm_handoff_production_status(tree, scratch);
     sptm_handoff_ans_firmware(tree, scratch);
     sptm_handoff_dcp_firmware(tree, scratch);
+    /* The graphics coprocessor, dressed the way an iBoot that had loaded
+     * GFX.img4 leaves it -- the kext-side precondition for the M2
+     * handshake (RTBuddy's iBootLoaded path). */
+    sptm_handoff_gfx_firmware(tree, scratch);
     sptm_handoff_dcp_local_power(tree, scratch);
     sptm_handoff_display_pitch(tree, scratch);
     sptm_handoff_vram(tree, scratch, boot_args);
     sptm_handoff_watchdog_no_pmu(tree, scratch);
     sptm_handoff_sep_skip_lynx(tree, scratch);
     sptm_handoff_clpc_no_ane(tree, scratch);
+    sptm_handoff_sleep_disabled(tree, scratch);
     sptm_handoff_root_hash_mismatch(tree, scratch);
     sptm_handoff_no_eapfs(tree, scratch);
     /*
@@ -5665,6 +5968,7 @@ HANDOFF uint32_t sptm_handoff_run(
 
     /* The kernel, wherever iBoot left it. */
     sptm_handoff_kernel_patch(tree, scratch);
+    sptm_handoff_gpu_unmap_timeout(tree);
 
     /* And the two the monitor alone cares about. */
     if (monitor != 0) {

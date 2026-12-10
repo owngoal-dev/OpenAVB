@@ -108,6 +108,130 @@ static void synthetic(void)
           adt_rd32(counts + 4 + 4 * (unsigned)tail));
 }
 
+static void adt_push_node(uint8_t **p, uint32_t props, uint32_t children)
+{
+    adt_wr32(*p, props);
+    adt_wr32(*p + 4, children);
+    *p += 8;
+}
+
+static void adt_push_prop(uint8_t **p, const char *name, const void *val, uint32_t size)
+{
+    uint32_t padded = (size + 3u) & ~3u;
+    size_t nlen = strlen(name);
+
+    memset(*p, 0, ADT_PROP_HEADER + padded);
+    if (nlen >= ADT_NAME_LEN) {
+        nlen = ADT_NAME_LEN - 1;
+    }
+    memcpy(*p, name, nlen);
+    adt_wr32(*p + ADT_NAME_LEN, size);
+    if (size > 0) {
+        memcpy(*p + ADT_PROP_HEADER, val, size);
+    }
+    *p += ADT_PROP_HEADER + padded;
+}
+
+static void adt_push_range(uint8_t **p, const char *name, uint64_t at, uint64_t len)
+{
+    uint8_t raw[16];
+
+    for (unsigned k = 0; k < 8; k++) {
+        raw[k] = (uint8_t)(at >> (k * 8));
+        raw[8 + k] = (uint8_t)(len >> (k * 8));
+    }
+    adt_push_prop(p, name, raw, sizeof(raw));
+}
+
+static void test_map_range(void)
+{
+    uint8_t tree[2048];
+    uint8_t *p = tree;
+    uint64_t at, len;
+
+    memset(tree, 0, sizeof(tree));
+    adt_push_node(&p, 1, 1);
+    adt_push_prop(&p, "name", "device-tree", 12);
+    adt_push_node(&p, 1, 1);
+    adt_push_prop(&p, "name", "chosen", 7);
+    adt_push_node(&p, 8, 0);
+    adt_push_prop(&p, "name", "memory-map", 11);
+    adt_push_range(&p, "TXM-rx", ~0ull, ~0ull);
+    adt_push_range(&p, "ZeroEntry", 0ull, 0ull);
+    adt_push_range(&p, "ZeroLen", 0x804000000ull, 0ull);
+    adt_push_range(&p, "MaxLen", 0x804000000ull, ~0ull);
+    adt_push_range(&p, "Overflow", 0xfffffffffffff000ull, 0x2000ull);
+    adt_push_range(&p, "BootKC-rx", 0x804000000ull, 0x100000ull);
+    adt_push_range(&p, "Kernel-__TEXT_EXEC", 0x805000000ull, 0x200000ull);
+    CHECK((size_t)(p - tree) <= sizeof(tree), "synthetic ADT overflowed buffer");
+
+    /* Unloaded sentinel {~0ULL, ~0ULL} must be rejected with zeroed outputs. */
+    at = 0xdeadbeefull;
+    len = 0xcafebabeull;
+    CHECK(map_range(tree, "TXM-rx", &at, &len) == 0 && at == 0 && len == 0,
+          "TXM-rx sentinel not rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    /* {0, 0} and zero-length entries must be rejected with zeroed outputs. */
+    at = 0xdeadbeefull;
+    len = 0xcafebabeull;
+    CHECK(map_range(tree, "ZeroEntry", &at, &len) == 0 && at == 0 && len == 0,
+          "ZeroEntry not rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    at = 0xdeadbeefull;
+    len = 0xcafebabeull;
+    CHECK(map_range(tree, "ZeroLen", &at, &len) == 0 && at == 0 && len == 0,
+          "ZeroLen not rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    /* Max-length sentinel and wrap-around overflow must be rejected. */
+    at = 0xdeadbeefull;
+    len = 0xcafebabeull;
+    CHECK(map_range(tree, "MaxLen", &at, &len) == 0 && at == 0 && len == 0,
+          "MaxLen not rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    at = 0xdeadbeefull;
+    len = 0xcafebabeull;
+    CHECK(map_range(tree, "Overflow", &at, &len) == 0 && at == 0 && len == 0,
+          "Overflow not rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    /* Missing property must return 0 with zeroed outputs. */
+    at = 0xdeadbeefull;
+    len = 0xcafebabeull;
+    CHECK(map_range(tree, "Missing", &at, &len) == 0 && at == 0 && len == 0,
+          "Missing not rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    /* Valid range must succeed and return exact {at, len}. */
+    at = 0;
+    len = 0;
+    CHECK(map_range(tree, "BootKC-rx", &at, &len) == 1 &&
+          at == 0x804000000ull && len == 0x100000ull,
+          "BootKC-rx valid range rejected: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+
+    /* Sentinel BootKC-rx must allow kc_text_range to fall through to Kernel-__TEXT_EXEC. */
+    p = tree;
+    memset(tree, 0, sizeof(tree));
+    adt_push_node(&p, 1, 1);
+    adt_push_prop(&p, "name", "device-tree", 12);
+    adt_push_node(&p, 1, 1);
+    adt_push_prop(&p, "name", "chosen", 7);
+    adt_push_node(&p, 3, 0);
+    adt_push_prop(&p, "name", "memory-map", 11);
+    adt_push_range(&p, "BootKC-rx", ~0ull, ~0ull);
+    adt_push_range(&p, "Kernel-__TEXT_EXEC", 0x804000000ull, 0x100000ull);
+    at = 0;
+    len = 0;
+    CHECK(kc_text_range(tree, &at, &len) == 1 &&
+          at == 0x804000000ull && len == 0x100000ull,
+          "kc_text_range fallback failed: at=%llx len=%llx",
+          (unsigned long long)at, (unsigned long long)len);
+}
+
 static int scan_image(const char *path, const char *expect)
 {
     FILE *f = fopen(path, "rb");
@@ -199,6 +323,7 @@ int main(void)
         }
     } else {
         synthetic();
+        test_map_range();
     }
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

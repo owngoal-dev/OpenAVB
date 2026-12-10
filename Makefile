@@ -1,7 +1,14 @@
-LLVM_PREFIX ?= /opt/homebrew/opt/llvm/bin
+# Homebrew's llvm and lld (iphone-cli: `make bootstrap`), found where this
+# host's Homebrew keeps them; LLVM_PREFIX and LLD override.
+ifeq ($(origin LLVM_PREFIX),undefined)
+LLVM_PREFIX := $(shell brew --prefix llvm 2>/dev/null)/bin
+endif
+ifeq ($(origin LLD),undefined)
+LLD := $(shell brew --prefix lld 2>/dev/null)/bin/ld.lld
+endif
 CC := $(LLVM_PREFIX)/clang
 HOST_CC ?= clang
-LD := /opt/homebrew/bin/ld.lld
+LD := $(LLD)
 OBJCOPY := $(LLVM_PREFIX)/llvm-objcopy
 READOBJ := $(LLVM_PREFIX)/llvm-readobj
 R2 := r2
@@ -169,6 +176,7 @@ BOOT_FIRMWARE_PROVIDER_OWNER_TEST := \
 	$(BUILD)/boot_firmware_provider_owner_tests
 RUNTIME_BOOT_HANDOFF_OWNER_TEST := $(BUILD)/runtime_boot_handoff_owner_tests
 SPTM_HANDOFF_KC_PATCHES_TEST := $(BUILD)/sptm_handoff_kc_patches_tests
+GPU_DEV_UNMAP_TIMEOUT_TEST := $(BUILD)/gpu_dev_unmap_timeout_tests
 SOURCE_IMAGE_HANDOFF_ABI_TEST := $(BUILD)/source_image_handoff_abi_tests
 BOOT_ARGUMENTS_COMPAT_TEST := $(BUILD)/boot_arguments_compat_tests
 BOOT_ARGUMENTS_OUTLINERS_TEST := $(BUILD)/boot_arguments_outliners_tests
@@ -860,9 +868,15 @@ $(RUNTIME_BOOT_HANDOFF_OWNER_TEST): \
 # not an input), and KC_IMAGE=<kernelcache> runs it over a real image.
 $(SPTM_HANDOFF_KC_PATCHES_TEST): \
 		tests/runtime/boot/sptm_handoff_kc_patches_tests.c \
-		src/runtime/boot/sptm_handoff_tree.c | $(BUILD)
+		src/runtime/boot/sptm_handoff_tree.c \
+		src/runtime/boot/gpu_dev_unmap_timeout.h | $(BUILD)
 	$(HOST_CC) -std=c17 -O2 -Wall -Wextra -Werror \
 		$(HOST_INCLUDES) $< -o $@
+
+$(GPU_DEV_UNMAP_TIMEOUT_TEST): \
+		tests/runtime/boot/gpu_dev_unmap_timeout_tests.c \
+		src/runtime/boot/gpu_dev_unmap_timeout.h | $(BUILD)
+	$(HOST_CC) -std=c17 -O2 -Wall -Wextra -Werror $< -o $@
 
 $(SOURCE_IMAGE_HANDOFF_ABI_TEST): \
 		tests/runtime/boot/source_image_handoff_abi_tests.c | $(BUILD)
@@ -1745,6 +1759,7 @@ verify: $(ROM) $(IBSS_IMAGE) $(PATCH_STORE_TEST) $(USB_IDENTITY_TEST) $(USB_EVEN
 	$(PLATFORM_SYSCFG_OWNER_TEST) \
 	$(RUNTIME_BOOT_HANDOFF_OWNER_TEST) \
 	$(SPTM_HANDOFF_KC_PATCHES_TEST) \
+	$(GPU_DEV_UNMAP_TIMEOUT_TEST) \
 	$(SOURCE_IMAGE_HANDOFF_ABI_TEST) \
 	$(BOOT_FIRMWARE_PROVIDER_OWNER_TEST) \
 	$(RUNTIME_REGISTRY_TEST) $(RUNTIME_PROVIDER_TEST) \
@@ -1894,6 +1909,7 @@ verify: $(ROM) $(IBSS_IMAGE) $(PATCH_STORE_TEST) $(USB_IDENTITY_TEST) $(USB_EVEN
 	$(PLATFORM_SYSCFG_OWNER_TEST)
 	$(RUNTIME_BOOT_HANDOFF_OWNER_TEST)
 	$(SPTM_HANDOFF_KC_PATCHES_TEST)
+	$(GPU_DEV_UNMAP_TIMEOUT_TEST)
 	$(SOURCE_IMAGE_HANDOFF_ABI_TEST)
 	$(BOOT_FIRMWARE_PROVIDER_OWNER_TEST)
 	$(RUNTIME_REGISTRY_TEST)
